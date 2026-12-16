@@ -68,3 +68,49 @@ create policy "members read broadcasts" on public.broadcasts for select using(ex
 create policy "members read recordings" on public.recordings for select using(exists(select 1 from public.broadcasts b join public.workspace_members m on m.workspace_id=b.workspace_id where b.id=broadcast_id and m.user_id=auth.uid()));
 -- Add server-authorized write policies after the application authorization model is implemented.
 -- Never store plaintext OAuth tokens or stream keys in these tables.
+
+
+-- Automatically create a profile for every new Auth user.
+create or replace function public.handle_new_user()
+returns trigger language plpgsql security definer set search_path = ''
+as $$
+begin
+  insert into public.profiles (id, display_name)
+  values (new.id, coalesce(new.raw_user_meta_data ->> 'display_name', split_part(new.email, '@', 1)));
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created after insert on auth.users
+for each row execute procedure public.handle_new_user();
+
+-- Atomic workspace creation: the authenticated creator becomes its owner.
+create or replace function public.create_workspace(workspace_name text)
+returns uuid language plpgsql security definer set search_path = ''
+as $$
+declare
+  new_workspace_id uuid;
+  clean_name text := btrim(workspace_name);
+begin
+  if auth.uid() is null then raise exception 'Authentication required'; end if;
+  if clean_name is null or char_length(clean_name) < 2 or char_length(clean_name) > 80 then
+    raise exception 'Workspace name must be between 2 and 80 characters';
+  end if;
+  insert into public.workspaces (name, owner_id)
+  values (clean_name, auth.uid()) returning id into new_workspace_id;
+  insert into public.workspace_members (workspace_id, user_id, role)
+  values (new_workspace_id, auth.uid(), 'owner');
+  return new_workspace_id;
+end;
+$$;
+revoke all on function public.create_workspace(text) from public;
+grant execute on function public.create_workspace(text) to authenticated;
+
+drop policy if exists "members read membership" on public.workspace_members;
+create policy "workspace members read memberships"
+on public.workspace_members for select
+using (exists (
+  select 1 from public.workspace_members own
+  where own.workspace_id = workspace_members.workspace_id and own.user_id = auth.uid()
+));
