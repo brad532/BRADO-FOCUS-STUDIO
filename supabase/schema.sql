@@ -114,3 +114,36 @@ using (exists (
   select 1 from public.workspace_members own
   where own.workspace_id = workspace_members.workspace_id and own.user_id = auth.uid()
 ));
+
+
+-- SECURITY DEFINER membership helper avoids recursive RLS evaluation on workspace_members.
+create or replace function public.is_workspace_member(target_workspace_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1 from public.workspace_members
+    where workspace_id = target_workspace_id and user_id = auth.uid()
+  );
+$$;
+revoke all on function public.is_workspace_member(uuid) from public;
+grant execute on function public.is_workspace_member(uuid) to authenticated;
+
+drop policy if exists "members read workspaces" on public.workspaces;
+create policy "members read workspaces" on public.workspaces for select
+using (public.is_workspace_member(id));
+
+drop policy if exists "workspace members read memberships" on public.workspace_members;
+create policy "workspace members read memberships" on public.workspace_members for select
+using (public.is_workspace_member(workspace_id));
+
+drop policy if exists "members read destinations" on public.destinations;
+create policy "members read destinations" on public.destinations for select
+using (public.is_workspace_member(workspace_id));
+
+drop policy if exists "members read broadcasts" on public.broadcasts;
+create policy "members read broadcasts" on public.broadcasts for select
+using (public.is_workspace_member(workspace_id));
